@@ -220,9 +220,9 @@ def test_call_tool_handler_rebuilds_configured_server_transport(
             assert call_count["n"] == 1
         else:
             assert parsed == {"error" if application_error else "result": "reconnected"}
-            # The recovered result is the tool's real answer either way; an application error is
-            # still one breaker strike (#10447), a success resets the counter.
-            assert mcp_tool._server_error_counts.get("resumed", 0) == (1 if application_error else 0)
+            # The recovered result is the tool's real answer either way. isError proves the
+            # transport answered and therefore resets transport strikes (#376).
+            assert mcp_tool._server_error_counts.get("resumed", 0) == 0
             assert call_count["n"] == 2
         assert routes == [expected_route, expected_route]
         assert configs == [transport_config, transport_config]
@@ -233,6 +233,7 @@ def test_call_tool_handler_rebuilds_configured_server_transport(
         run_future.result(timeout=5)
         mcp_tool._servers.pop("resumed", None)
         mcp_tool._server_error_counts.pop("resumed", None)
+        mcp_tool._server_internal_error_counts.pop("resumed", None)
         mcp_tool._server_breaker_opened_at.pop("resumed", None)
         mcp_tool._tool_read_only_hints.pop("resumed", None)
 

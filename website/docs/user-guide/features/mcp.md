@@ -55,6 +55,27 @@ List the files in /home/user/projects and summarize the repo structure.
 
 Hermes will discover the MCP server's tools and use them like any other tool.
 
+### MCP tool circuit breaker
+
+The MCP client opens its per-server breaker after three consecutive transport failures or three
+JSON-RPC internal errors (`-32603`). A successful call closes both streaks. Valid JSON-RPC request
+errors (`-32600`, `-32601`, `-32602`) and MCP tool results with `isError: true` are returned to the
+caller and clear transport failures; they do not mean the connection is down. The first pause is
+10 seconds by default. Failed half-open probes double it up to 60 seconds.
+
+Set a positive finite per-server initial pause in `~/.hermes/config.yaml` when needed:
+
+```yaml
+mcp_servers:
+  filesystem:
+    command: "npx"
+    args: ["-y", "@modelcontextprotocol/server-filesystem", "/home/user/projects"]
+    circuit_breaker_cooldown_seconds: 20
+```
+
+The configured initial pause is capped at 60 seconds. This policy applies to the server connection
+for the active Hermes profile.
+
 ## Catalog: one-click install for Nous-approved MCPs
 
 Hermes ships a curated catalog of MCP servers that Nous staff has reviewed

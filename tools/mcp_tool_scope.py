@@ -68,7 +68,8 @@ _KEYED_LEDGERS = (
     "_servers", "_server_scope_keys", "_server_tool_scopes", "_server_connect_errors",
     "_lazy_server_configs", "_lazy_server_fingerprints", "_lazy_server_tool_names",
     "_server_connect_retry_after", "_server_connect_failures", "_server_error_counts",
-    "_server_breaker_opened_at", "_server_errors_all_application", "_server_trust_levels",
+    "_server_internal_error_counts", "_server_breaker_opened_at", "_server_breaker_category",
+    "_server_breaker_backoff", "_server_trust_levels",
     "_tool_read_only_hints", "_server_cost_policies")
 _KEYED_SETS = ("_server_connecting", "_parallel_safe_servers")
 
@@ -79,10 +80,13 @@ def rekey_unscoped_connections(scope: str) -> None:
     ``(launch scope, name)``, so without this its live servers read as disconnected until a restart."""
     from tools.registry import registry
     with _core._lock:
-        for attr in _KEYED_LEDGERS:
-            ledger = getattr(_core, attr)
-            for key in [k for k in ledger if isinstance(k, str)]:
-                ledger[(scope, key)] = ledger.pop(key)
+        # Global registry lock precedes the breaker lock everywhere; breaker paths never acquire
+        # the registry lock while holding their dedicated state lock.
+        with _core._server_breaker_lock:
+            for attr in _KEYED_LEDGERS:
+                ledger = getattr(_core, attr)
+                for key in [k for k in ledger if isinstance(k, str)]:
+                    ledger[(scope, key)] = ledger.pop(key)
         for attr in _KEYED_SETS:
             keys = getattr(_core, attr)
             bare = {k for k in keys if isinstance(k, str)}

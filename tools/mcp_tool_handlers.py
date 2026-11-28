@@ -312,17 +312,22 @@ def _check_circuit_breaker(server_name: str) -> Optional[str]:
     half-open: the next call probes; success resets, failure re-bumps and re-arms the cooldown."""
     from tools.mcp_tool_scope import _resolve_server_key
     key = _resolve_server_key(server_name)
-    failures = _core._server_error_counts.get(key, 0)
-    age = time.monotonic() - _core._server_breaker_opened_at.get(key, 0.0)
-    if failures < _core._CIRCUIT_BREAKER_THRESHOLD or age >= _core._CIRCUIT_BREAKER_COOLDOWN_SEC:
+    with _core._server_breaker_lock:
+        category = _core._server_breaker_category.get(key, "transport")
+        failures = (_core._server_internal_error_counts.get(key, 0) if category == "internal"
+                    else _core._server_error_counts.get(key, 0))
+        opened_at = _core._server_breaker_opened_at.get(key)
+        cooldown = _core._server_breaker_backoff.get(key)
+    if opened_at is None:
         return None
-    retry_in = max(1, int(_core._CIRCUIT_BREAKER_COOLDOWN_SEC - age))
-    if _core._server_errors_all_application.get(key):
-        # The server answered every time; the calls were rejected. Calling it "unreachable" sent the
-        # model to the user instead of to its own arguments (#11113).
-        return tool_error(f"MCP server '{server_name}' rejected the last {failures} calls (it is reachable; see the "
-                          f"error text those calls returned). Paused for ~{retry_in}s. Do NOT repeat the same call — "
-                          f"fix the arguments/URL/target or use a different approach.")
+    cooldown = cooldown or _core._configured_breaker_cooldown(key)
+    age = time.monotonic() - opened_at
+    if age >= cooldown:
+        return None
+    retry_in = max(1, int(cooldown - age))
+    if category == "internal":
+        return tool_error(f"MCP server '{server_name}' returned {failures} consecutive internal errors. "
+                          f"Paused for ~{retry_in}s. Do NOT retry this tool yet; check the server.")
     return tool_error(f"MCP server '{server_name}' is unreachable after {failures} consecutive failures. "
                       f"Auto-retry available in ~{retry_in}s. Do NOT retry "
                       f"this tool yet — use alternative approaches or ask the user to check the MCP server.")
@@ -370,15 +375,37 @@ def _result_is_error(result) -> bool:
 
 
 def _record_call_outcome(server_name: str, result) -> Any:
-    """Breaker bookkeeping: an error payload from the tool itself still counts as a strike (#10447),
-    flagged as an application error so the open-breaker message stays truthful."""
+    """An MCP tool error is a valid response: preserve it and clear transport strikes."""
     if isinstance(result, _RefusedRetry):
         return result
     if _result_is_error(result):
-        _core._bump_server_error(server_name, application=True)
+        _core._reset_transport_error(server_name)
     else:
         _core._reset_server_error(server_name)
     return result
+
+
+def _jsonrpc_error_code(exc: BaseException):
+    """Return the structural JSON-RPC code across MCP SDK exception generations."""
+    try:
+        from tools.mcp_tool_errors import _unwrap_exception_group
+        root = _unwrap_exception_group(exc)
+    except Exception:
+        root = exc
+    code = getattr(getattr(root, "error", None), "code", None)
+    return getattr(root, "code", None) if code is None else code
+
+
+def _record_rpc_exception(server_name: str, exc: BaseException) -> None:
+    """Separate JSON-RPC request/internal errors from failures that indicate a broken transport."""
+    code = _jsonrpc_error_code(exc)
+    if code in (-32600, -32601, -32602):
+        _core._reset_transport_error(server_name)
+    elif code == -32603:
+        # The combined update keeps a half-open timestamp available to re-arm backoff.
+        _core._bump_server_error(server_name, category="internal", reset_transport=True)
+    else:
+        _core._bump_server_error(server_name)
 
 
 def _strike(server_name: str, message: str, **extra) -> str:
@@ -403,14 +430,22 @@ def _lookup_reconnectable_server(server_name: str, require_loop: bool = False):
 
 def _retry_once(server_name: str, retry_call, op_description: str, what: str):
     """Re-run ``retry_call`` after a recovery step. Returns the result when the RPC completed
-    (an application error is still the tool's real answer, and still a breaker strike per #10447);
-    None when the retry raised (caller falls through)."""
+    (an application error is still the tool's real answer and resets transport strikes), or a
+    typed failure marker so callers do not classify the original exception a second time."""
     try:
         result = retry_call()
     except Exception as retry_exc:
         logger.warning("MCP %s/%s retry after %s failed: %s", server_name, op_description, what, retry_exc)
-        return None
+        _record_rpc_exception(server_name, retry_exc)
+        return _RetryFailure(retry_exc)
     return _record_call_outcome(server_name, result)
+
+
+class _RetryFailure:
+    """A recovery retry failed; retain that exception's category for breaker bookkeeping."""
+
+    def __init__(self, exc: BaseException):
+        self.exc = exc
 
 
 def _handle_auth_error_and_retry(server_name: str, exc: BaseException, retry_call, op_description: str):
@@ -433,8 +468,13 @@ def _handle_auth_error_and_retry(server_name: str, exc: BaseException, retry_cal
                 server_name, srv, op_description=f"{op_description} after OAuth recovery", timeout=15):
             _core._reset_server_error(server_name)
         result = _retry_once(server_name, retry_call, op_description, "auth recovery")
-        if result is not None:
+        if result is not None and not isinstance(result, _RetryFailure):
             return result
+        if isinstance(result, _RetryFailure):
+            if _is_auth_error(result.exc):
+                return tool_error(_NEEDS_REAUTH_MSG.format(
+                    s=server_name, detail=_auth_error_detail(result.exc)), needs_reauth=True, server=server_name)
+            return tool_error(_mcp_call_failed_message(result.exc), server=server_name)
     return _strike(server_name, _NEEDS_REAUTH_MSG.format(s=server_name, detail=_auth_error_detail(exc)),
                    needs_reauth=True, server=server_name)
 
@@ -482,7 +522,10 @@ def _handle_session_expired_and_retry(server_name: str, exc: BaseException, retr
         logger.warning("MCP server '%s': reconnect did not ready within 15s after session-expired error; "
                        "falling through to error response.", server_name)
         return None
-    return _retry_once(server_name, retry_call, op_description, "session reconnect")
+    result = _retry_once(server_name, retry_call, op_description, "session reconnect")
+    if isinstance(result, _RetryFailure):
+        return tool_error(_mcp_call_failed_message(result.exc), server=server_name)
+    return result
 
 
 class _StdioChildExited(RuntimeError):
@@ -543,7 +586,8 @@ def _handle_stdio_child_exited_and_retry(server_name: str, exc: Exception, retry
         return _strike(server_name, _STDIO_DIED_AGAIN_MSG.format(s=server_name))
     except Exception as retry_exc:
         logger.warning("MCP %s/%s retry after stdio respawn failed: %s", server_name, op_description, retry_exc)
-        return _strike(server_name, _sanitize_error(
+        _record_rpc_exception(server_name, retry_exc)
+        return tool_error(_sanitize_error(
             f"MCP call failed after respawning the stdio subprocess for '{server_name}': "
             f"{type(retry_exc).__name__}: {_exc_str(retry_exc)}"))
 
@@ -566,6 +610,11 @@ def _dispatch(server_name: str, server: Any, op: str, call, tool_timeout: float,
     except InterruptedError:
         return tool_error("MCP call interrupted: user sent a new message")
     except Exception as exc:
+        # These are complete JSON-RPC responses. They cannot be repaired by auth refresh,
+        # session-expiry heuristics, or replaying the request through a recovered transport.
+        if _jsonrpc_error_code(exc) in (-32600, -32601, -32602, -32603):
+            on_final_failure(exc)
+            return tool_error(_mcp_call_failed_message(exc))
         for recover in recoverers:
             recovered = recover(server_name, exc, call_once, op)
             if recovered is not None:
@@ -928,7 +977,7 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
             return _render_call_tool_result(result, server_name, image_paths, for_model=native_images)
 
         def _on_failure(exc):
-            _core._bump_server_error(server_name)
+            _record_rpc_exception(server_name, exc)
             logger.error("MCP tool %s/%s call failed: %s", server_name, tool_name, exc)
 
         failures: list = []  # each attempt's exception; the first tells whether the call ever reached the server
