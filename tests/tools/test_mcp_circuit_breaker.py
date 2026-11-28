@@ -36,6 +36,7 @@ def _install_stub_server(mcp_tool_module, name: str, call_tool_impl):
 
     server = MagicMock()
     server.name = name
+    server._config = {}
     session = MagicMock()
     session.call_tool = call_tool_impl
     server.session = session
@@ -86,8 +87,11 @@ def _install_stub_server(mcp_tool_module, name: str, call_tool_impl):
     mcp_tool_module._servers[name] = server
     mcp_tool_module._server_trust_levels[name] = "full"  # registration records one for every server
     mcp_tool_module._server_error_counts.pop(name, None)
+    mcp_tool_module._server_internal_error_counts.pop(name, None)
     if hasattr(mcp_tool_module, "_server_breaker_opened_at"):
         mcp_tool_module._server_breaker_opened_at.pop(name, None)
+        mcp_tool_module._server_breaker_category.pop(name, None)
+        mcp_tool_module._server_breaker_backoff.pop(name, None)
     return server
 
 
@@ -95,8 +99,11 @@ def _cleanup(mcp_tool_module, name: str) -> None:
     mcp_tool_module._servers.pop(name, None)
     mcp_tool_module._server_trust_levels.pop(name, None)
     mcp_tool_module._server_error_counts.pop(name, None)
+    mcp_tool_module._server_internal_error_counts.pop(name, None)
     if hasattr(mcp_tool_module, "_server_breaker_opened_at"):
         mcp_tool_module._server_breaker_opened_at.pop(name, None)
+        mcp_tool_module._server_breaker_category.pop(name, None)
+        mcp_tool_module._server_breaker_backoff.pop(name, None)
 
 
 # ---------------------------------------------------------------------------
@@ -169,6 +176,9 @@ def test_circuit_breaker_half_opens_after_cooldown(monkeypatch, tmp_path):
 
         # On probe success the breaker must close (count reset to 0).
         assert mcp_tool._server_error_counts.get("srv", 0) == 0
+        assert mcp_tool._server_internal_error_counts.get("srv", 0) == 0
+        assert "srv" not in mcp_tool._server_breaker_category
+        assert "srv" not in mcp_tool._server_breaker_backoff
     finally:
         _cleanup(mcp_tool, "srv")
 
@@ -343,6 +353,7 @@ def test_circuit_breaker_cleared_on_reconnect(monkeypatch, tmp_path):
     from tools import mcp_tool_loop as _mcp_loop
     from tools.mcp_oauth_manager import get_manager, reset_manager_for_tests
     from mcp.client.auth import OAuthFlowError
+    from mcp.shared.exceptions import MCPError
 
     reset_manager_for_tests()
 
@@ -368,13 +379,9 @@ def test_circuit_breaker_cleared_on_reconnect(monkeypatch, tmp_path):
     monkeypatch.setattr(mgr, "handle_401", _h401)
 
     try:
-        # Retry fails *after* the successful reconnect. Under the old
-        # implementation this bumps an already-tripped counter even
-        # higher. Under fix #2 the reset happens on successful
-        # reconnect, and the post-retry bump only raises the fresh
-        # count to 1 — still below threshold.
+        # Retry fails after the successful reconnect with a different RPC category.
         def _retry_call():
-            raise OAuthFlowError("still failing post-reconnect")
+            raise MCPError(code=-32603, message="internal error after OAuth recovery")
 
         result = _mcp_handlers._handle_auth_error_and_retry(
             "srv",
@@ -382,20 +389,17 @@ def test_circuit_breaker_cleared_on_reconnect(monkeypatch, tmp_path):
             _retry_call,
             "tools/call test",
         )
-        # The call as a whole still surfaces needs_reauth because the
-        # retry itself didn't succeed, but the breaker state must
-        # reflect the successful reconnect.
+        # OAuth recovery succeeded. The retry's own internal error should be
+        # surfaced directly instead of requesting another re-authentication.
         assert result is not None
         parsed = json.loads(result)
-        assert parsed.get("needs_reauth") is True, parsed
+        assert "internal error after OAuth recovery" in parsed["error"]
+        assert "needs_reauth" not in parsed
 
-        # Post-reconnect count was reset to 0, then the failing retry
-        # bumped it to exactly 1 — well below threshold.
-        count = mcp_tool._server_error_counts.get("srv", 0)
-        assert count < mcp_tool._CIRCUIT_BREAKER_THRESHOLD, (
-            f"successful reconnect must reset the breaker below threshold; "
-            f"got count={count}, threshold={mcp_tool._CIRCUIT_BREAKER_THRESHOLD}"
-        )
+        # The retry's own JSON-RPC category is preserved: no transport strike,
+        # exactly one internal strike, and the auth error is not counted again.
+        assert mcp_tool._server_error_counts.get("srv", 0) == 0
+        assert mcp_tool._server_internal_error_counts.get("srv", 0) == 1
     finally:
         _cleanup(mcp_tool, "srv")
 
@@ -575,10 +579,8 @@ def test_initial_connect_budget_parks_instead_of_exiting_then_revives(monkeypatc
     asyncio.run(_scenario())
 
 
-def test_breaker_opened_by_tool_errors_says_rejected_not_unreachable(monkeypatch, tmp_path):
-    """Three completed calls whose payload is an error still open the breaker (#10447), but the
-    open-breaker message must not claim the server is unreachable — it answered every time
-    (#11113); a single transport strike in the streak makes it "unreachable" again."""
+def test_is_error_result_resets_transport_streak(monkeypatch, tmp_path):
+    """An isError response is preserved but proves the transport answered (#376)."""
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
 
     from tools import mcp_tool
@@ -599,14 +601,146 @@ def test_breaker_opened_by_tool_errors_says_rejected_not_unreachable(monkeypatch
         handler = _make_tool_handler("srv", "fetch", 10.0)
         for _ in range(mcp_tool._CIRCUIT_BREAKER_THRESHOLD):
             assert "DNS lookup failed" in json.loads(handler({}))["error"]
-        tripped = json.loads(handler({}))["error"].lower()
-        assert "rejected" in tripped and "unreachable" not in tripped, tripped
+        next_result = json.loads(handler({}))
+        assert "DNS lookup failed" in next_result["error"]
+        assert mcp_tool._server_error_counts.get("srv", 0) == 0
 
         mcp_tool._reset_server_error("srv")
-        mcp_tool._bump_server_error("srv")                      # transport strike
-        mcp_tool._bump_server_error("srv", application=True)
-        mcp_tool._bump_server_error("srv", application=True)
+        mcp_tool._bump_server_error("srv")
+        mcp_tool._bump_server_error("srv")
+        mcp_tool._bump_server_error("srv")
         assert "unreachable" in json.loads(handler({}))["error"].lower()
     finally:
         _cleanup(mcp_tool, "srv")
-        mcp_tool._server_errors_all_application.pop("srv", None)
+
+
+@pytest.mark.parametrize("code", [-32600, -32601, -32602])
+def test_jsonrpc_request_errors_clear_transport_streak(monkeypatch, tmp_path, code):
+    """Real SDK request errors keep their response and let the next valid request through."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    exceptions = pytest.importorskip("mcp.shared.exceptions")
+    from tools import mcp_tool
+    from tools.mcp_tool_handlers import _make_tool_handler
+
+    async def _call_tool_error(*a, **kw):
+        raise exceptions.MCPError(code=code, message="invalid request")
+
+    _install_stub_server(mcp_tool, "srv", _call_tool_error)
+    _mcp_loop._ensure_mcp_loop()
+    try:
+        handler = _make_tool_handler("srv", "call", 10.0)
+        mcp_tool._server_error_counts["srv"] = 2
+        result = json.loads(handler({}))
+        assert "MCP call failed" in result["error"]
+        assert mcp_tool._server_error_counts.get("srv", 0) == 0
+        assert "srv" not in mcp_tool._server_breaker_opened_at
+    finally:
+        _cleanup(mcp_tool, "srv")
+
+
+def test_jsonrpc_internal_error_uses_independent_breaker(monkeypatch, tmp_path):
+    """-32603 proves the transport answered but opens its own internal-error breaker."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    exceptions = pytest.importorskip("mcp.shared.exceptions")
+    from tools import mcp_tool
+    from tools.mcp_tool_handlers import _make_tool_handler
+
+    async def _call_tool_error(*a, **kw):
+        raise exceptions.MCPError(code=-32603, message="internal error")
+
+    _install_stub_server(mcp_tool, "srv", _call_tool_error)
+    _mcp_loop._ensure_mcp_loop()
+    try:
+        handler = _make_tool_handler("srv", "call", 10.0)
+        for _ in range(mcp_tool._CIRCUIT_BREAKER_THRESHOLD):
+            assert "internal error" in json.loads(handler({}))["error"].lower()
+        assert mcp_tool._server_error_counts.get("srv", 0) == 0
+        assert mcp_tool._server_internal_error_counts.get("srv", 0) == 3
+        opened = json.loads(handler({}))["error"].lower()
+        assert "internal errors" in opened and "unreachable" not in opened
+    finally:
+        _cleanup(mcp_tool, "srv")
+
+
+@pytest.mark.parametrize("code", [-32000, -32001])
+def test_sdk_synthetic_transport_codes_count_as_transport_failures(monkeypatch, tmp_path, code):
+    """The SDK's synthetic disconnect/timeout error codes remain transport failures."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    exceptions = pytest.importorskip("mcp.shared.exceptions")
+    from tools import mcp_tool
+    from tools.mcp_tool_handlers import _make_tool_handler
+
+    async def _call_tool_error(*a, **kw):
+        raise exceptions.MCPError(code=code, message="transport unavailable")
+
+    _install_stub_server(mcp_tool, "srv", _call_tool_error)
+    _mcp_loop._ensure_mcp_loop()
+    try:
+        handler = _make_tool_handler("srv", "call", 10.0)
+        for _ in range(mcp_tool._CIRCUIT_BREAKER_THRESHOLD):
+            assert "transport unavailable" in json.loads(handler({}))["error"].lower()
+        assert mcp_tool._server_error_counts.get("srv", 0) == 3
+        assert mcp_tool._server_internal_error_counts.get("srv", 0) == 0
+    finally:
+        _cleanup(mcp_tool, "srv")
+
+
+def test_probe_failure_changes_category_and_doubles_configured_cooldown(monkeypatch, tmp_path):
+    """A technical probe failure reopens even when its category changes."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    exceptions = pytest.importorskip("mcp.shared.exceptions")
+    from tools import mcp_tool, mcp_tool_handlers as handlers
+
+    server = _install_stub_server(mcp_tool, "srv", None)
+    server._config = {"circuit_breaker_cooldown_seconds": 15}
+    now = [100.0]
+    monkeypatch.setattr(mcp_tool.time, "monotonic", lambda: now[0])
+    try:
+        for _ in range(mcp_tool._CIRCUIT_BREAKER_THRESHOLD):
+            mcp_tool._bump_server_error("srv")
+        assert mcp_tool._server_breaker_backoff["srv"] == 15
+        now[0] += 15
+        handlers._record_rpc_exception("srv", exceptions.MCPError(code=-32603, message="internal probe error"))
+        assert mcp_tool._server_internal_error_counts["srv"] == 1
+        assert mcp_tool._server_breaker_category["srv"] == "internal"
+        assert mcp_tool._server_breaker_backoff["srv"] == 30
+        assert "internal errors" in json.loads(handlers._check_circuit_breaker("srv"))["error"]
+        now[0] += 30
+        assert handlers._check_circuit_breaker("srv") is None
+    finally:
+        _cleanup(mcp_tool, "srv")
+
+
+@pytest.mark.parametrize("value", [0, -1, float("inf"), float("nan"), 10 ** 400])
+def test_invalid_configured_cooldown_uses_default(tmp_path, value):
+    """Malformed YAML values, including integers too large to convert, fall back safely."""
+    from tools import mcp_tool
+    server = _install_stub_server(mcp_tool, "srv", None)
+    server._config = {"circuit_breaker_cooldown_seconds": value}
+    try:
+        assert mcp_tool._configured_breaker_cooldown("srv") == mcp_tool._CIRCUIT_BREAKER_COOLDOWN_SEC
+    finally:
+        _cleanup(mcp_tool, "srv")
+
+
+def test_stdio_respawn_retry_keeps_request_error_classification(monkeypatch, tmp_path):
+    """An RPC response after pre-dispatch respawn is not a transport strike."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    exceptions = pytest.importorskip("mcp.shared.exceptions")
+    from tools import mcp_tool, mcp_tool_handlers as handlers
+
+    server = _install_stub_server(mcp_tool, "srv", None)
+    monkeypatch.setattr(handlers, "_lookup_reconnectable_server", lambda *_a, **_kw: server)
+    monkeypatch.setattr(handlers, "_mcp_loop_running", lambda: True)
+    monkeypatch.setattr(handlers._loop, "_signal_reconnect_and_wait", lambda *a, **kw: True)
+
+    def _retry():
+        raise exceptions.MCPError(code=-32602, message="invalid params")
+
+    try:
+        result = handlers._handle_stdio_child_exited_and_retry(
+            "srv", handlers._StdioChildExited("dead before dispatch", in_flight=False), _retry, "tools/call demo")
+        assert "invalid params" in json.loads(result)["error"]
+        assert mcp_tool._server_error_counts.get("srv", 0) == 0
+    finally:
+        _cleanup(mcp_tool, "srv")
