@@ -565,6 +565,7 @@ _server_internal_error_counts: dict[Any, int] = {}
 _server_breaker_opened_at: dict[Any, float] = {}
 _server_breaker_category: dict[Any, str] = {}
 _server_breaker_backoff: dict[Any, float] = {}
+_server_breaker_lock = threading.Lock()
 _CIRCUIT_BREAKER_THRESHOLD = 3
 _CIRCUIT_BREAKER_COOLDOWN_SEC = 10.0
 _CIRCUIT_BREAKER_MAX_COOLDOWN_SEC = 60.0
@@ -586,26 +587,29 @@ _server_cost_policies: dict[Any, Any] = {}
 _TRUST_FULL, _TRUST_UNTRUSTED = "full", "untrusted"
 
 
-def _bump_server_error(server_name: str, *, category: str = "transport") -> None:
+def _bump_server_error(server_name: str, *, category: str = "transport", reset_transport: bool = False) -> None:
     """Count an internal or transport failure and open/reopen after three consecutive strikes."""
     from tools.mcp_tool_scope import _resolve_server_key
     key = _resolve_server_key(server_name)
-    ledger = _server_internal_error_counts if category == "internal" else _server_error_counts
-    n = ledger.get(key, 0) + 1
-    ledger[key] = n
-    cooldown = _server_breaker_backoff.get(key, _configured_breaker_cooldown(key))
-    was_probe = (key in _server_breaker_opened_at
-                 and time.monotonic() - _server_breaker_opened_at[key] >= cooldown)
-    if n >= _CIRCUIT_BREAKER_THRESHOLD or was_probe:
+    with _server_breaker_lock:
+        if reset_transport:
+            _server_error_counts[key] = 0
+        ledger = _server_internal_error_counts if category == "internal" else _server_error_counts
+        n = ledger.get(key, 0) + 1
+        ledger[key] = n
+        now = time.monotonic()
+        cooldown = _server_breaker_backoff.get(key, _configured_breaker_cooldown(key))
+        opened_at = _server_breaker_opened_at.get(key)
+        was_probe = opened_at is not None and now - opened_at >= cooldown
+        window_active = opened_at is not None and not was_probe
         if was_probe:
-            _server_breaker_backoff[key] = min(
-                _CIRCUIT_BREAKER_MAX_COOLDOWN_SEC,
-                cooldown * 2,
-            )
-        else:
+            _server_breaker_backoff[key] = min(_CIRCUIT_BREAKER_MAX_COOLDOWN_SEC, cooldown * 2)
+            _server_breaker_category[key] = category
+            _server_breaker_opened_at[key] = now
+        elif n >= _CIRCUIT_BREAKER_THRESHOLD and not window_active:
             _server_breaker_backoff[key] = _configured_breaker_cooldown(key)
-        _server_breaker_category[key] = category
-        _server_breaker_opened_at[key] = time.monotonic()
+            _server_breaker_category[key] = category
+            _server_breaker_opened_at[key] = now
 
 
 def _configured_breaker_cooldown(key: Any) -> float:
@@ -630,22 +634,24 @@ def _reset_server_error(server_name: str) -> None:
     """Close both breaker categories on a successful MCP round trip."""
     from tools.mcp_tool_scope import _resolve_server_key
     key = _resolve_server_key(server_name)
-    _server_error_counts[key] = 0
-    _server_internal_error_counts[key] = 0
-    _server_breaker_opened_at.pop(key, None)
-    _server_breaker_category.pop(key, None)
-    _server_breaker_backoff.pop(key, None)
+    with _server_breaker_lock:
+        _server_error_counts[key] = 0
+        _server_internal_error_counts[key] = 0
+        _server_breaker_opened_at.pop(key, None)
+        _server_breaker_category.pop(key, None)
+        _server_breaker_backoff.pop(key, None)
 
 
 def _reset_transport_error(server_name: str) -> None:
     """A valid JSON-RPC response proves the connection works, even when the request was invalid."""
     from tools.mcp_tool_scope import _resolve_server_key
     key = _resolve_server_key(server_name)
-    _server_error_counts[key] = 0
-    if _server_breaker_category.get(key) == "transport":
-        _server_breaker_opened_at.pop(key, None)
-        _server_breaker_category.pop(key, None)
-        _server_breaker_backoff.pop(key, None)
+    with _server_breaker_lock:
+        _server_error_counts[key] = 0
+        if _server_breaker_category.get(key) == "transport":
+            _server_breaker_opened_at.pop(key, None)
+            _server_breaker_category.pop(key, None)
+            _server_breaker_backoff.pop(key, None)
 
 
 # Servers opted into parallel tool calls, keyed by the consuming profile's own key (``foo-bar``/

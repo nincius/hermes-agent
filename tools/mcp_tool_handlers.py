@@ -312,12 +312,17 @@ def _check_circuit_breaker(server_name: str) -> Optional[str]:
     half-open: the next call probes; success resets, failure re-bumps and re-arms the cooldown."""
     from tools.mcp_tool_scope import _resolve_server_key
     key = _resolve_server_key(server_name)
-    category = _core._server_breaker_category.get(key, "transport")
-    failures = (_core._server_internal_error_counts.get(key, 0) if category == "internal"
-                else _core._server_error_counts.get(key, 0))
-    age = time.monotonic() - _core._server_breaker_opened_at.get(key, 0.0)
-    cooldown = _core._server_breaker_backoff.get(key, _core._configured_breaker_cooldown(key))
-    if key not in _core._server_breaker_opened_at or age >= cooldown:
+    with _core._server_breaker_lock:
+        category = _core._server_breaker_category.get(key, "transport")
+        failures = (_core._server_internal_error_counts.get(key, 0) if category == "internal"
+                    else _core._server_error_counts.get(key, 0))
+        opened_at = _core._server_breaker_opened_at.get(key)
+        cooldown = _core._server_breaker_backoff.get(key)
+    if opened_at is None:
+        return None
+    cooldown = cooldown or _core._configured_breaker_cooldown(key)
+    age = time.monotonic() - opened_at
+    if age >= cooldown:
         return None
     retry_in = max(1, int(cooldown - age))
     if category == "internal":
@@ -397,11 +402,8 @@ def _record_rpc_exception(server_name: str, exc: BaseException) -> None:
     if code in (-32600, -32601, -32602):
         _core._reset_transport_error(server_name)
     elif code == -32603:
-        # Keep the open timestamp through this reset: if this was a half-open probe,
-        # the internal error must re-arm the breaker and extend its backoff.
-        from tools.mcp_tool_scope import _resolve_server_key
-        _core._server_error_counts[_resolve_server_key(server_name)] = 0
-        _core._bump_server_error(server_name, category="internal")
+        # The combined update keeps a half-open timestamp available to re-arm backoff.
+        _core._bump_server_error(server_name, category="internal", reset_transport=True)
     else:
         _core._bump_server_error(server_name)
 

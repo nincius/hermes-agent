@@ -711,6 +711,41 @@ def test_probe_failure_changes_category_and_doubles_configured_cooldown(monkeypa
         _cleanup(mcp_tool, "srv")
 
 
+def test_concurrent_inflight_probe_failures_do_not_shorten_backoff(monkeypatch, tmp_path):
+    """Two already-dispatched probes cannot reset the first probe's longer open window."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    from tools import mcp_tool
+
+    _install_stub_server(mcp_tool, "srv", None)
+    now = [200.0]
+    monkeypatch.setattr(mcp_tool.time, "monotonic", lambda: now[0])
+    with mcp_tool._server_breaker_lock:
+        mcp_tool._server_error_counts["srv"] = 2
+        mcp_tool._server_breaker_category["srv"] = "transport"
+        mcp_tool._server_breaker_opened_at["srv"] = 190.0
+        mcp_tool._server_breaker_backoff["srv"] = 10.0
+
+    start = Barrier(2)
+
+    def _finish_probe():
+        start.wait()
+        mcp_tool._bump_server_error("srv")
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(_finish_probe) for _ in range(2)]
+            for future in futures:
+                future.result()
+        assert mcp_tool._server_error_counts["srv"] == 4
+        assert mcp_tool._server_breaker_opened_at["srv"] == 200.0
+        assert mcp_tool._server_breaker_backoff["srv"] == 20.0
+    finally:
+        _cleanup(mcp_tool, "srv")
+
+
 @pytest.mark.parametrize("value", [0, -1, float("inf"), float("nan"), 10 ** 400])
 def test_invalid_configured_cooldown_uses_default(tmp_path, value):
     """Malformed YAML values, including integers too large to convert, fall back safely."""

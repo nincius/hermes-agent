@@ -80,10 +80,13 @@ def rekey_unscoped_connections(scope: str) -> None:
     ``(launch scope, name)``, so without this its live servers read as disconnected until a restart."""
     from tools.registry import registry
     with _core._lock:
-        for attr in _KEYED_LEDGERS:
-            ledger = getattr(_core, attr)
-            for key in [k for k in ledger if isinstance(k, str)]:
-                ledger[(scope, key)] = ledger.pop(key)
+        # Global registry lock precedes the breaker lock everywhere; breaker paths never acquire
+        # the registry lock while holding their dedicated state lock.
+        with _core._server_breaker_lock:
+            for attr in _KEYED_LEDGERS:
+                ledger = getattr(_core, attr)
+                for key in [k for k in ledger if isinstance(k, str)]:
+                    ledger[(scope, key)] = ledger.pop(key)
         for attr in _KEYED_SETS:
             keys = getattr(_core, attr)
             bare = {k for k in keys if isinstance(k, str)}
