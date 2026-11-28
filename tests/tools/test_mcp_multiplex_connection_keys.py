@@ -39,7 +39,8 @@ def two_profiles(tmp_path, monkeypatch):
     monkeypatch.setattr(_config, "_filter_suspicious_mcp_servers", lambda servers: servers)
     ledgers = ("_servers", "_server_scope_keys", "_server_tool_scopes", "_server_connecting",
                "_server_connect_errors", "_server_connect_retry_after", "_server_connect_failures",
-               "_server_error_counts", "_server_breaker_opened_at", "_lazy_server_configs",
+               "_server_error_counts", "_server_internal_error_counts", "_server_breaker_opened_at",
+               "_server_breaker_category", "_server_breaker_backoff", "_lazy_server_configs",
                "_mcp_tool_server_names", "_orphaned_adopters", "_parallel_safe_servers",
                "_server_trust_levels", "_tool_read_only_hints")
     saved = {n: type(getattr(core, n))(getattr(core, n)) for n in ledgers}
@@ -74,16 +75,17 @@ def test_same_named_server_with_other_credentials_is_a_separate_connection(two_p
     cfg_a = {"url": "https://mcp.example/x", "headers": {"Authorization": "Bearer A"}}
     cfg_b = {"url": "https://mcp.example/x", "headers": {"Authorization": "Bearer B"}}
 
-    two_profiles("a")
+    scope_a = two_profiles("a")
     srv_a = _server("x", cfg_a)
     disc._adopt_server("x", srv_a)
     srv_a._registered_tool_names = reg._register_server_tools("x", srv_a, cfg_a)
     assert toolsets.resolve_toolset("mcp-x") == ["mcp__x__t"]
     for _ in range(core._CIRCUIT_BREAKER_THRESHOLD):
         core._bump_server_error("x")
+    core._server_internal_error_counts[(scope_a, "x")] = 2
     disc._note_connect_failure("y", RuntimeError("boom"))
 
-    two_profiles("b")
+    scope_b = two_profiles("b")
     # B's own view: no tools yet, its memo is not A's, and A's connection is not "connected" for B.
     assert registry.get_tool_names_for_toolset("mcp-x") == []
     assert toolsets.resolve_toolset("mcp-x") == []
@@ -92,11 +94,12 @@ def test_same_named_server_with_other_credentials_is_a_separate_connection(two_p
     assert "x" in disc._select_new_servers({"x": cfg_b})
     assert not disc._connect_cooldown_active("y")
     assert handlers._check_circuit_breaker("x") is None
+    assert core._server_internal_error_counts[(scope_a, "x")] == 2
+    assert (scope_b, "x") not in core._server_internal_error_counts
 
     # One server's identity resolver raising refuses adoption of that server only: discovery for
     # B's scope survives and A's healthy same-identity connection is still adopted.
     from tools import mcp_tool_transport as transport
-    scope_a = next(key[0] for key in core._servers if key[1] == "x")
     same = {"url": "https://mcp.example/same", "headers": {"Authorization": "Bearer same"}}
     for name in ("ok", "boom"):
         srv = _server(name, dict(same))

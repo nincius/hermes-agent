@@ -81,8 +81,11 @@ def _install_stub_server(mcp_tool_module, name: str, call_tool_impl,
     mcp_tool_module._servers[name] = server
     mcp_tool_module._server_trust_levels[name] = "full"  # registration records one for every server
     mcp_tool_module._server_error_counts.pop(name, None)
+    mcp_tool_module._server_internal_error_counts.pop(name, None)
     if hasattr(mcp_tool_module, "_server_breaker_opened_at"):
         mcp_tool_module._server_breaker_opened_at.pop(name, None)
+        mcp_tool_module._server_breaker_category.pop(name, None)
+        mcp_tool_module._server_breaker_backoff.pop(name, None)
     return server
 
 
@@ -90,8 +93,11 @@ def _cleanup(mcp_tool_module, name: str) -> None:
     mcp_tool_module._servers.pop(name, None)
     mcp_tool_module._server_trust_levels.pop(name, None)
     mcp_tool_module._server_error_counts.pop(name, None)
+    mcp_tool_module._server_internal_error_counts.pop(name, None)
     if hasattr(mcp_tool_module, "_server_breaker_opened_at"):
         mcp_tool_module._server_breaker_opened_at.pop(name, None)
+        mcp_tool_module._server_breaker_category.pop(name, None)
+        mcp_tool_module._server_breaker_backoff.pop(name, None)
 
 
 def test_precall_dead_children_respawn_and_retry(monkeypatch, tmp_path):
